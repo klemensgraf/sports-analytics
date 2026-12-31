@@ -2,6 +2,11 @@ when:
   - event: pull_request
   - event: push
     branch: main
+
+concurrency:
+  limit: 1
+  group: build-deploy-${CI_COMMIT_BRANCH}
+
 clone:
   git:
     image: woodpeckerci/plugin-git
@@ -9,21 +14,23 @@ clone:
       partial: false
       depth: 0
       tags: true
+
 steps:
   - name: calculate-release-tags
     image: ghcr.io/purpleclay/nsv:v0.12.2
     commands:
       - |
-        set -eu
-
-        VERSION="$(nsv next --major-prefixes breaking --minor-prefixes feat --patch-prefixes fix,chore)"
         SHORT_SHA="$(printf '%.12s' "$CI_COMMIT_SHA")"
+        printf '%s\n' "$SHORT_SHA" > .tags
 
-        test -n "$VERSION"
-        test -n "$SHORT_SHA"
-
-        printf 'v%s\n%s\nlatest\n' "$VERSION" "$SHORT_SHA" > .tags
-        nl -ba .tags
+        if [ "$CI_COMMIT_BRANCH" = "main" ]; then
+          VERSION="v$(nsv next --major-prefixes breaking --minor-prefixes feat --patch-prefixes fix,chore)"
+          printf '%s\n' "$VERSION" >> .tags
+          printf 'latest\n' >> .tags
+          printf '%s\n' "$VERSION" > .release-tag
+        else
+          printf 'dev\n' >> .tags
+        fi
     when:
       - event: push
         branch: main
@@ -39,50 +46,43 @@ steps:
     when:
       - event: pull_request
 
-  - name: publish-main
+  - name: publish-runtime
     depends_on:
       - calculate-release-tags
     image: woodpeckerci/plugin-docker-buildx:6
     settings:
       dockerfile: docker/Dockerfile
-      repo: cr.alumia.ai/oss/sports-analytics
-      registry: cr.alumia.ai
+      repo: cr.local.klemensgraf.com/oss/sports-analytics
+      registry: cr.local.klemensgraf.com
       username:
         from_secret: REGISTRY_USERNAME
       password:
         from_secret: REGISTRY_TOKEN
       platforms: linux/amd64,linux/arm64
       tags_file: .tags
-      cache_from: type=registry\,ref=cr.alumia.ai/oss/sports-analytics:buildcache
-      cache_to: type=registry,ref=cr.alumia.ai/oss/sports-analytics:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
     when:
       - event: push
         branch: main
 
   - name: create-release-tag
     depends_on:
-      - publish-main
       - calculate-release-tags
+      - publish-runtime
     image: alpine/git:2.47.2
     environment:
-      CODEBERG_USERNAME:
-        from_secret: CODEBERG_USERNAME
-      CODEBERG_TOKEN:
-        from_secret: CODEBERG_TOKEN
+      GITHUB_TOKEN:
+        from_secret: GITHUB_TOKEN
     commands:
       - |
-        set -eu
-
-        nl -ba .tags
-
-        read -r VERSION < .tags
+        read -r VERSION < .release-tag
         test -n "$VERSION"
         printf 'Release version: %s\n' "$VERSION"
 
         git config user.name "woodpecker-ci[bot]"
-        git config user.email "woodpecker-ci@noreply.codeberg.org"
+        git config user.email "woodpecker-ci@users.noreply.github.com"
         git tag -a "$VERSION" -m "chore: tagged release $VERSION"
-        git push "https://$${CODEBERG_USERNAME}:$${CODEBERG_TOKEN}@codeberg.org/$${CI_REPO}.git" "refs/tags/$${VERSION}"
+        git push "https://x-access-token:$${GITHUB_TOKEN}@github.com/$${CI_REPO}.git" "refs/tags/$${VERSION}"
     when:
       - event: push
         branch: main
+
